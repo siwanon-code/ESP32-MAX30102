@@ -1,0 +1,475 @@
+#include <Wire.h>
+#include "MAX30105.h"
+#include "spo2_algorithm.h"
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// =====================================================
+// PIN CONFIG
+// =====================================================
+// MAX30102 I2C
+#define MAX_SDA 21
+#define MAX_SCL 22
+
+// OLED I2C
+#define OLED_SDA 18
+#define OLED_SCL 19
+
+// Buttons
+#define BUTTON_NEXT 4
+#define BUTTON_PREV 5
+
+// OLED config
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+#define OLED_ADDR 0x3C   // ถ้าจอไม่ขึ้นลองเปลี่ยนเป็น 0x3D
+
+// Optional debug LED
+#define READ_LED 2
+
+// =====================================================
+// OBJECTS
+// =====================================================
+MAX30105 particleSensor;
+TwoWire I2COLED = TwoWire(1);
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &I2COLED, OLED_RESET);
+
+// =====================================================
+// SENSOR DATA
+// =====================================================
+uint32_t irBuffer[100];
+uint32_t redBuffer[100];
+
+int32_t bufferLength = 100;
+int32_t spo2 = 0;
+int8_t validSPO2 = 0;
+int32_t heartRate = 0;
+int8_t validHeartRate = 0;
+
+// =====================================================
+// APP STATE
+// =====================================================
+enum PageMode {
+  PAGE_HR = 0,
+  PAGE_SPO2 = 1,
+  PAGE_TEMP = 2,
+  PAGE_ALL = 3
+};
+
+byte currentPage = PAGE_HR;
+
+float temperatureC = 0.0;
+
+// =====================================================
+// TIMING / BUTTONS
+// =====================================================
+bool lastNextState = HIGH;
+bool lastPrevState = HIGH;
+unsigned long lastNextDebounceTime = 0;
+unsigned long lastPrevDebounceTime = 0;
+
+const unsigned long debounceDelay = 180;
+const unsigned long tempInterval = 1000; // ms
+unsigned long lastTempReadTime = 0;
+
+// =====================================================
+// SETTINGS
+// =====================================================
+const uint32_t FINGER_THRESHOLD = 50000;
+
+// =====================================================
+// HELPERS
+// =====================================================
+const char* getPageTitle(byte page) {
+  switch (page) {
+    case PAGE_HR:   return "Page 1: HR";
+    case PAGE_SPO2: return "Page 2: SpO2";
+    case PAGE_TEMP: return "Page 3: Temp";
+    case PAGE_ALL:  return "Page 4: All";
+    default:        return "Unknown";
+  }
+}
+
+bool isFingerDetected() {
+  return irBuffer[99] >= FINGER_THRESHOLD;
+}
+
+void clearDisplaySafe() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+}
+
+void drawHeader(const char* title) {
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(title);
+  display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+}
+
+void showBootScreen(const char* line1, const char* line2 = "", const char* line3 = "") {
+  clearDisplaySafe();
+  display.setTextSize(1);
+  display.setCursor(0, 10);
+  display.println(line1);
+  display.setCursor(0, 26);
+  display.println(line2);
+  display.setCursor(0, 42);
+  display.println(line3);
+  display.display();
+}
+
+void drawNoFingerScreen(const char* title) {
+  clearDisplaySafe();
+  drawHeader(title);
+
+  display.setTextSize(2);
+  display.setCursor(10, 24);
+  display.println("No Finger");
+
+  display.setTextSize(1);
+  display.setCursor(10, 52);
+  display.println("Place finger steady");
+  display.display();
+}
+
+// =====================================================
+// BUTTON CONTROL
+// =====================================================
+void checkButtons() {
+  bool nextState = digitalRead(BUTTON_NEXT);
+  bool prevState = digitalRead(BUTTON_PREV);
+
+  if (lastNextState == HIGH && nextState == LOW) {
+    if (millis() - lastNextDebounceTime > debounceDelay) {
+      currentPage++;
+      if (currentPage > PAGE_ALL) currentPage = PAGE_HR;
+      lastNextDebounceTime = millis();
+    }
+  }
+
+  if (lastPrevState == HIGH && prevState == LOW) {
+    if (millis() - lastPrevDebounceTime > debounceDelay) {
+      if (currentPage == PAGE_HR) currentPage = PAGE_ALL;
+      else currentPage--;
+      lastPrevDebounceTime = millis();
+    }
+  }
+
+  lastNextState = nextState;
+  lastPrevState = prevState;
+}
+
+// =====================================================
+// TEMPERATURE
+// =====================================================
+void updateTemperature() {
+  if (millis() - lastTempReadTime >= tempInterval) {
+    temperatureC = particleSensor.readTemperature();
+    lastTempReadTime = millis();
+  }
+}
+
+// =====================================================
+// DISPLAY PAGES
+// =====================================================
+void drawHRPage() {
+  if (!isFingerDetected()) {
+    drawNoFingerScreen(getPageTitle(PAGE_HR));
+    return;
+  }
+
+  clearDisplaySafe();
+  drawHeader(getPageTitle(PAGE_HR));
+
+  display.setTextSize(1);
+  display.setCursor(0, 18);
+  display.println("Heart Rate");
+
+  display.setTextSize(3);
+  display.setCursor(0, 30);
+  if (validHeartRate) display.print(heartRate);
+  else display.print("--");
+
+  display.setTextSize(1);
+  display.setCursor(96, 48);
+  display.println("bpm");
+
+  display.display();
+}
+
+void drawSpO2Page() {
+  if (!isFingerDetected()) {
+    drawNoFingerScreen(getPageTitle(PAGE_SPO2));
+    return;
+  }
+
+  clearDisplaySafe();
+  drawHeader(getPageTitle(PAGE_SPO2));
+
+  display.setTextSize(1);
+  display.setCursor(0, 18);
+  display.println("Oxygen Saturation");
+
+  display.setTextSize(3);
+  display.setCursor(0, 30);
+  if (validSPO2) {
+    display.print(spo2);
+    display.print("%");
+  } else {
+    display.print("--%");
+  }
+
+  display.display();
+}
+
+void drawTempPage() {
+  clearDisplaySafe();
+  drawHeader(getPageTitle(PAGE_TEMP));
+
+  display.setTextSize(1);
+  display.setCursor(0, 18);
+  display.println("Sensor Temperature");
+
+  display.setTextSize(2);
+  display.setCursor(0, 32);
+  display.print(temperatureC, 1);
+  display.print(" C");
+
+  display.setTextSize(1);
+  display.setCursor(0, 54);
+  display.println("Chip temperature");
+  display.display();
+}
+
+void drawAllPage() {
+  clearDisplaySafe();
+  drawHeader(getPageTitle(PAGE_ALL));
+
+  display.setTextSize(1);
+  display.setCursor(0, 16);
+  display.print("HR: ");
+  if (isFingerDetected() && validHeartRate) display.print(heartRate);
+  else display.print("--");
+  display.println(" bpm");
+
+  display.setCursor(0, 30);
+  display.print("SpO2: ");
+  if (isFingerDetected() && validSPO2) {
+    display.print(spo2);
+    display.println("%");
+  } else {
+    display.println("--");
+  }
+
+  display.setCursor(0, 44);
+  display.print("Temp: ");
+  display.print(temperatureC, 1);
+  display.println(" C");
+
+  display.setCursor(0, 56);
+  if (isFingerDetected()) display.println("Finger detected");
+  else display.println("No finger");
+
+  display.display();
+}
+
+void updateDisplay() {
+  switch (currentPage) {
+    case PAGE_HR:   drawHRPage();   break;
+    case PAGE_SPO2: drawSpO2Page(); break;
+    case PAGE_TEMP: drawTempPage(); break;
+    case PAGE_ALL:  drawAllPage();  break;
+  }
+}
+
+// =====================================================
+// I2C SCAN
+// =====================================================
+void scanBus(TwoWire &bus, const char *name) {
+  Serial.print("\nScanning ");
+  Serial.println(name);
+
+  byte found = 0;
+  for (byte addr = 1; addr < 127; addr++) {
+    bus.beginTransmission(addr);
+    byte error = bus.endTransmission();
+    if (error == 0) {
+      Serial.print("Found device at 0x");
+      if (addr < 16) Serial.print("0");
+      Serial.println(addr, HEX);
+      found++;
+    }
+  }
+
+  if (found == 0) {
+    Serial.println("No I2C devices found");
+  }
+}
+
+// =====================================================
+// SAMPLE ACQUISITION
+// =====================================================
+void acquireInitialSamples() {
+  for (byte i = 0; i < bufferLength; i++) {
+    while (!particleSensor.available()) {
+      particleSensor.check();
+      checkButtons();
+      updateTemperature();
+    }
+
+    redBuffer[i] = particleSensor.getRed();
+    irBuffer[i] = particleSensor.getIR();
+    particleSensor.nextSample();
+
+    checkButtons();
+    updateTemperature();
+  }
+}
+
+void shiftOldSamples() {
+  for (byte i = 25; i < 100; i++) {
+    redBuffer[i - 25] = redBuffer[i];
+    irBuffer[i - 25] = irBuffer[i];
+  }
+}
+
+void acquireNewSamples25() {
+  for (byte i = 75; i < 100; i++) {
+    while (!particleSensor.available()) {
+      particleSensor.check();
+      checkButtons();
+      updateTemperature();
+      updateDisplay();
+    }
+
+    digitalWrite(READ_LED, !digitalRead(READ_LED));
+
+    redBuffer[i] = particleSensor.getRed();
+    irBuffer[i] = particleSensor.getIR();
+    particleSensor.nextSample();
+
+    checkButtons();
+    updateTemperature();
+  }
+}
+
+void calculateVitals() {
+  maxim_heart_rate_and_oxygen_saturation(
+    irBuffer,
+    bufferLength,
+    redBuffer,
+    &spo2,
+    &validSPO2,
+    &heartRate,
+    &validHeartRate
+  );
+}
+
+void printSerialStatus() {
+  Serial.print("Page=");
+  Serial.print(currentPage + 1);
+
+  Serial.print(", HR=");
+  Serial.print(heartRate);
+  Serial.print(", HRvalid=");
+  Serial.print(validHeartRate);
+
+  Serial.print(", SpO2=");
+  Serial.print(spo2);
+  Serial.print(", SpO2valid=");
+  Serial.print(validSPO2);
+
+  Serial.print(", Temp=");
+  Serial.print(temperatureC, 1);
+
+  Serial.print(", IR=");
+  Serial.print(irBuffer[99]);
+
+  Serial.print(", Finger=");
+  Serial.println(isFingerDetected() ? "YES" : "NO");
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+
+  pinMode(BUTTON_NEXT, INPUT_PULLUP);
+  pinMode(BUTTON_PREV, INPUT_PULLUP);
+  pinMode(READ_LED, OUTPUT);
+  digitalWrite(READ_LED, LOW);
+
+  // เริ่ม I2C 2 บัส
+  Wire.begin(MAX_SDA, MAX_SCL, 400000);      // MAX30102
+  I2COLED.begin(OLED_SDA, OLED_SCL, 400000); // OLED
+
+  Serial.println("====================================");
+  Serial.println("ESP32 Health Monitor - 2 I2C Buses");
+  Serial.println("====================================");
+
+  scanBus(Wire, "MAX bus");
+  scanBus(I2COLED, "OLED bus");
+
+  // OLED
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    Serial.println("OLED init failed");
+    while (1) {
+      delay(10);
+    }
+  }
+
+  showBootScreen("OLED OK", "Initializing sensor...", "");
+  delay(1000);
+
+  // MAX30102/MAX30105
+  if (!particleSensor.begin(Wire, I2C_SPEED_FAST)) {
+    Serial.println("MAX30102/MAX30105 init failed");
+    showBootScreen("MAX3010x init failed", "Check wiring/power", "");
+    while (1) {
+      delay(10);
+    }
+  }
+
+  // Sensor config
+  byte ledBrightness = 60;
+  byte sampleAverage = 4;
+  byte ledMode = 2;      // Red + IR
+  byte sampleRate = 100;
+  int pulseWidth = 411;
+  int adcRange = 4096;
+
+  particleSensor.setup(ledBrightness, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
+  particleSensor.setPulseAmplitudeGreen(0);
+
+  temperatureC = particleSensor.readTemperature();
+  lastTempReadTime = millis();
+
+  showBootScreen("System Ready", "BTN1(GPIO4): Next", "BTN2(GPIO5): Prev");
+  delay(1500);
+
+  showBootScreen("Place finger on sensor", "Wait for stable reading", "");
+  delay(1500);
+
+  Serial.println("System ready");
+}
+
+// =====================================================
+// LOOP
+// =====================================================
+void loop() {
+  acquireInitialSamples();
+  calculateVitals();
+  updateDisplay();
+  printSerialStatus();
+
+  while (1) {
+    shiftOldSamples();
+    acquireNewSamples25();
+    calculateVitals();
+    updateDisplay();
+    printSerialStatus();
+  }
+}
